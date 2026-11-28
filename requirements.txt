@@ -1,3 +1,6 @@
 chromadb
 groq
 pypdf
+fastapi
+python-multipart
+uvicorn

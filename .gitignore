@@ -1,4 +1,5 @@
 env/
 chroma_db/
+chroma_db_*/
 __pycache__/
 .DS_Store
