@@ -14,10 +14,14 @@ FLOW 1: INGEST  (python rag.py ingest)  -  files on disk  ->  chunks in ChromaDB
    |
    |-- get_collection(reset=True) .................. empty ChromaDB collection "policies"
    |
-   '-- for each .md / .txt / .pdf file in DOCS_DIR:
+   '-- for each .md / .txt / .pdf file in DOCS_DIR (sorted by name):
+        |
+        |-- content_hash(bytes) .................... SHA-256 fingerprint of the file
+        |    '-- seen before in this run? .......... yes -> skip: "Skipped faq-copy.md:
+        |                                                   same content as faq.md"
         index_file(path, col)
          |
-         |-- col.delete(source = file name) ........ remove old chunks of this file
+         |-- content_hash(bytes) ................... stored with every chunk as "sha256"
          |
          |-- read_sections(path) ................... file  ->  [(section_name, text), ...]
          |    |
@@ -37,15 +41,26 @@ FLOW 1: INGEST  (python rag.py ingest)  -  files on disk  ->  chunks in ChromaDB
          |                        |-- cut_long_sentence()      cut sentences over 900 chars
          |                        '-- last_sentences()         200-char overlap between chunks
          |
+         |-- col.delete(source = file name) ........ remove old chunks of this file (only after
+         |                                           reading worked, so a bad file keeps the old one)
+         |
          '-- col.add(ids, texts, metadata) ......... ChromaDB embeds and stores every chunk
 
   Data at each step (example: docs/faq.md):
     file            docs/faq.md
+    fingerprint     "3f1a9c...e2"  (SHA-256 of the file's bytes)
     sections        [("Is parking available?", "Free parking is available behind ..."), ...]
     chunks          ["Free parking is available behind the building ...", ...]
     stored chunk    id "faq.md-5"
                     text "Is parking available?\\nFree parking is available behind ..."
-                    metadata {"source": "faq.md", "section": "Is parking available?"}
+                    metadata {"source": "faq.md", "section": "Is parking available?",
+                              "sha256": "3f1a9c...e2"}
+
+  Duplicate-check helpers (used by app.py's upload):
+    content_hash(data)       bytes      -> "3f1a9c...e2"
+    file_with_hash(sha256)   fingerprint -> "faq.md" or None   (is this content indexed?)
+    hash_of_file(name)       "faq.md"    -> "3f1a9c...e2" or None
+    chunk_count(name)        "faq.md"    -> 8
 
 -------------------------------------------------------------------------------------------
 FLOW 2: ASK  (python rag.py ask "question")  -  question  ->  answer + sources
@@ -67,7 +82,8 @@ FLOW 2: ASK  (python rag.py ask "question")  -  question  ->  answer + sources
 
   Who calls these from outside:
     eval.py  ->  rag.ingest(), rag.retrieve(), rag.ask()
-    app.py   ->  rag.index_file()  (POST /upload),  rag.retrieve() + rag.ask()  (POST /ask)
+    app.py   ->  rag.content_hash(), file_with_hash(), hash_of_file(), chunk_count(),
+                 index_file()  (POST /upload);  rag.retrieve() + rag.ask()  (POST /ask)
 -------------------------------------------------------------------------------------------
 
 Usage:
@@ -77,6 +93,7 @@ Usage:
 To use another set of documents, set both folders, for example:
     RAG_DOCS_DIR=restaurant_docs RAG_DB_DIR=chroma_db_restaurant_docs python rag.py ingest
 """
+import hashlib
 import os
 import pathlib
 import re
@@ -359,44 +376,99 @@ def get_collection(reset=False):
 SUPPORTED = {".md", ".txt", ".pdf"}
 
 
+# ---------- content fingerprints (duplicate detection) ----------
+# Purpose: compute a fingerprint of a file's content. Identical bytes always give the same
+#          SHA-256, whatever the file is called, so it detects the same document under a new name.
+# Example:
+#   input:  content_hash(b"# Parking\nFree for 2 hours.")
+#   output: "3f1a9c...e2"   (64 hex characters; any change to the bytes gives a different value)
+def content_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# Purpose: find which file (if any) is already indexed with this content fingerprint.
+# Example:
+#   input:  file_with_hash("3f1a9c...e2")      output: "faq.md"   (already indexed under that name)
+#   input:  file_with_hash("0000...00")        output: None       (content not indexed yet)
+def file_with_hash(sha256, col=None):
+    col = col or get_collection()
+    found = col.get(where={"sha256": sha256}, limit=1, include=["metadatas"])["metadatas"]
+    return found[0]["source"] if found else None
+
+
+# Purpose: get the fingerprint stored for a file name, to tell "unchanged" from "new version".
+# Example:
+#   input:  hash_of_file("faq.md")       output: "3f1a9c...e2"
+#   input:  hash_of_file("missing.md")   output: None   (not indexed, or indexed before hashes existed)
+def hash_of_file(name, col=None):
+    col = col or get_collection()
+    found = col.get(where={"source": name}, limit=1, include=["metadatas"])["metadatas"]
+    return found[0].get("sha256") if found else None
+
+
+# Purpose: count how many chunks a file has in the index.
+# Example:
+#   input:  chunk_count("faq.md")      output: 8
+#   input:  chunk_count("missing.md")  output: 0
+def chunk_count(name, col=None):
+    col = col or get_collection()
+    return len(col.get(where={"source": name}, include=[])["ids"])
+
+
 # Purpose: add one file to the index (read -> chunk -> store), replacing any chunks it had
-#          before. Used by ingest() and by the API upload. Returns the number of chunks.
+#          before. Each chunk also stores the file's content fingerprint (sha256), which the
+#          duplicate checks use. Used by ingest() and by the API upload. Returns the chunk count.
 # Example:
 #   input:  index_file(Path("docs/faq.md"))
 #   output: 8    # faq.md was split into 8 chunks and stored; calling it again still leaves 8, not 16
 #   Each stored chunk looks like:
 #     id:       "faq.md-5"
 #     text:     "Is parking available?\nFree parking is available behind the building ..."
-#     metadata: {"source": "faq.md", "section": "Is parking available?"}
+#     metadata: {"source": "faq.md", "section": "Is parking available?", "sha256": "3f1a9c...e2"}
 def index_file(path, col=None):
     col = col or get_collection()
-    col.delete(where={"source": path.name})  # so re-uploading a file doesn't duplicate it
+    sha256 = content_hash(path.read_bytes())
 
+    # Read and chunk first: if the file can't be read (e.g. a damaged PDF), this raises an
+    # error before anything is deleted, so the previous version stays in the index.
     ids, docs, metas = [], [], []
     for section, text in read_sections(path):
         for chunk in chunk_text(text):
             ids.append(f"{path.name}-{len(ids)}")
             # Put the heading in front so the embedding knows what the chunk is about.
             docs.append(f"{section}\n{chunk}" if section else chunk)
-            metas.append({"source": path.name, "section": section})
+            metas.append({"source": path.name, "section": section, "sha256": sha256})
+
+    col.delete(where={"source": path.name})  # remove the old version, so nothing is duplicated
     if docs:
         col.add(ids=ids, documents=docs, metadatas=metas)
     return len(docs)
 
 
 # Purpose: rebuild the whole index from every supported file in DOCS_DIR
-#          (what "python rag.py ingest" runs).
+#          (what "python rag.py ingest" runs). A file whose content is identical to one
+#          already indexed in this run is skipped, so copies in the folder aren't indexed twice.
 # Example:
 #   input:  ingest()          (no arguments; uses DOCS_DIR and DB_DIR)
 #   output: nothing is returned; prints "Indexed 37 chunks from 6 files."
+#           With a copy in the folder it also prints
+#           "Skipped faq-copy.md: same content as faq.md"
 #           If the folder has no supported files it stops with "No documents found. ..."
 def ingest():
-    files = [p for p in DOCS_DIR.rglob("*") if p.suffix.lower() in SUPPORTED]
+    files = sorted(p for p in DOCS_DIR.rglob("*") if p.suffix.lower() in SUPPORTED)
     col = get_collection(reset=True)
-    total = sum(index_file(path, col) for path in files)
+    seen, total, indexed = {}, 0, 0  # seen: content fingerprint -> first file name with it
+    for path in files:
+        sha256 = content_hash(path.read_bytes())
+        if sha256 in seen:
+            print(f"Skipped {path.name}: same content as {seen[sha256]}")
+            continue
+        seen[sha256] = path.name
+        total += index_file(path, col)
+        indexed += 1
     if not total:
         sys.exit(f"No documents found. Put .md, .txt or .pdf files in ./{DOCS_DIR}")
-    print(f"Indexed {total} chunks from {len(files)} files.")
+    print(f"Indexed {total} chunks from {indexed} files.")
 
 
 # =====================================================================
